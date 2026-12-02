@@ -1,7 +1,8 @@
 # ScalpRider 24h v2
 
-[![make.fun](https://img.shields.io/badge/make.fun-bounty-blue)](https://make.fun/c/btc-race-24h-20261201-1800)
-[![repo](https://img.shields.io/badge/github-yuzzally%2Fscalp-rider-24h--20261201-black)](https://github.com/yuzzally/scalp-rider-24h-20261201)
+[![make.fun · btc-race-24h-20261201-1800](https://make.fun/badge/btc-race-24h-20261201-1800.svg)](https://make.fun/bounty/btc-race-24h-20261201-1800?utm_source=github&utm_medium=readme&utm_campaign=btc-race-24h-20261201-1800)
+[![rank](https://make.fun/badge/btc-race-24h-20261201-1800/yuzzally/scalp-rider-24h-20261201/rank.svg)](https://make.fun/bounty/btc-race-24h-20261201-1800/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-24h-20261201-1800)
+[![reward](https://make.fun/badge/btc-race-24h-20261201-1800/yuzzally/scalp-rider-24h-20261201/reward.svg)](https://make.fun/bounty/btc-race-24h-20261201-1800?utm_source=github&utm_medium=readme&utm_campaign=btc-race-24h-20261201-1800)
 
 A dual-mode trading bot for the make.fun 24-hour BTC scalp race
 (`btc-race-24h-20261201-1800`): it races Coinbase Wrapped BTC (cbBTC) on
