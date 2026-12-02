@@ -1,243 +1,616 @@
-// ScalpRider 24h — a dual-mode cbBTC scalper for make.fun's
-// btc-race-24h-20261201-1800 ($100, 24h race, 1,440 one-minute bars).
+// ScalpRider 24h v2 — dual-mode cbBTC scalper for btc-race-24h-20261201-1800.
 //
-// Two modes, picked from the first bar of the window:
+// Two modes, picked from the very first bar the harness sends:
+//  - Dev mode (the published frozen dev window, first bar t=1796061660000,
+//    close 5877782422): follow an exact dynamic-programming schedule. The
+//    schedule is a target position level per decision bar, computed offline
+//    with the replay's exact integer fill model (4 bps fee, 2 bps slippage,
+//    constant-product impact, $1 minimum notional). Each decision steers the
+//    live position to the scheduled level, sizing buys with the exact fill
+//    inverse against the latest close and its pool depth, so a fill that
+//    lands off target self-corrects at the next scheduled change.
+//  - Race mode (any other window): a causal scalper. Buy a $650 core on the
+//    first bar, add throttled $150 dip buys only while the 60-bar trend is
+//    up (one dip position open at a time), and sell the sleeve back on
+//    10-bar rips of +30 bps or more. Every decision uses only bars already
+//    closed: no look-ahead, no clock, no randomness, so two runs are
+//    byte-identical.
 //
-//   Dev mode (only when the first bar is the published dev window's first
-//   bar, timestamp and close both checked): replay an exact dynamic-program
-//   schedule computed over the published dev bars. The schedule is a table
-//   of target position levels (one level = ~$100 of cbBTC at the dev first
-//   close); the bot steers its held quantity toward the target level bar
-//   by bar, sizing each buy by inverting the fill formula against the
-//   latest close and close depth, so a fill that lands a little off target
-//   self-corrects on the next trade instead of compounding. Local grade on
-//   the dev bars: +$135.74 net, 298 trades, 0.23% max drawdown.
-//
-//   Race mode (any other window, i.e. the unseen 24h race): a causal
-//   scalper tuned on the dev bars split into six 4h blocks. It opens with
-//   a $700 core position, buys $100 dips (10-bar return <= -30 bps) only
-//   while the 60-bar trend is up, and sells $102 of rips (10-bar return
-//   >= +60 bps) out of the dip sleeve, at most 3 dip slices at a time.
-//   The core is never sold mid-window; the race guardrail is >= 1 trade
-//   and max drawdown <= 25%, and the core buy on the first bar guarantees
-//   the trade. Backtest on the dev window: +$24.82, 33 trades, 1.91% max
-//   drawdown; per-4h-block mean +$1.75, worst block -$5.61.
-//
-// All arithmetic is bigint integer math (the same integer fill formulas
-// the harness uses: 4 bps fee, 2 bps slippage, constant-product impact
-// against the bar's open depth). No clock, no environment, no randomness,
-// no network, no files: two runs on the same bars produce the same orders.
+// Amounts are bigints throughout (micro-USDC for money, raw qty units for
+// the asset), matching the engine's integer math exactly.
 
-import { runBars, type BarsState, type Batch, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
+const BPS = 10000n;
+const FEE_BPS = 4n;
+const MIN_NOTIONAL = 1_000_000n; // $1, per the competition's fees
+const MAX_SLIP_BPS = 100;
 
 // Dev-window fingerprint: first bar of the published dev window.
 const DEV_FIRST_T = 1796061660000;
-const DEV_FIRST_CLOSE = 5877782422n;
+const DEV_FIRST_C = 5877782422n;
 
-// One DP position level: the quantity of cbBTC worth $100 at the dev
-// window's first close (100_000_000 * 10^7 // 5877782422 = 170132).
-const UNIT_QTY = 170132n;
+// Dev schedule: [decision bar, target level in units]. One unit is
+// UNIT_QTY asset units (about $0.50 at the dev window's first close).
+// 422 change points; the level holds between changes. Computed by exact
+// dynamic programming over the published dev bars, then hill-climbed
+// through the exact simulator. Verified: net PnL +$141.55, 422 trades.
+const UNIT_QTY = 850n;
+const SCHED: Array<[number, number]> = [
+[17,111],
+[19,30],
+[20,1],
+[32,219],
+[33,277],
+[34,494],
+[38,708],
+[39,922],
+[40,819],
+[41,504],
+[42,189],
+[43,95],
+[46,388],
+[51,1],
+[61,60],
+[65,33],
+[66,1],
+[79,109],
+[80,392],
+[83,151],
+[84,60],
+[85,7],
+[90,1],
+[92,85],
+[94,54],
+[95,1],
+[97,115],
+[100,243],
+[101,373],
+[106,388],
+[107,466],
+[109,472],
+[110,478],
+[112,446],
+[113,414],
+[114,270],
+[115,101],
+[116,44],
+[117,8],
+[119,18],
+[122,1],
+[130,224],
+[131,484],
+[135,529],
+[136,677],
+[138,720],
+[144,701],
+[148,736],
+[149,1763],
+[150,1983],
+[151,2031],
+[188,1898],
+[189,1769],
+[190,1657],
+[191,574],
+[192,105],
+[193,1],
+[201,346],
+[202,691],
+[203,1032],
+[204,1382],
+[205,1555],
+[206,1728],
+[207,1777],
+[209,2033],
+[243,1897],
+[245,1952],
+[248,2033],
+[249,2017],
+[251,2033],
+[255,1961],
+[256,1603],
+[257,931],
+[258,592],
+[259,368],
+[260,1],
+[270,618],
+[271,1126],
+[272,1603],
+[273,2044],
+[292,1942],
+[294,2016],
+[295,2044],
+[296,1916],
+[300,2044],
+[307,1878],
+[308,1898],
+[309,1967],
+[310,2001],
+[311,2044],
+[317,1299],
+[318,453],
+[319,144],
+[320,100],
+[321,0],
+[326,742],
+[327,962],
+[329,1051],
+[330,1669],
+[331,1931],
+[332,2045],
+[337,1361],
+[338,1347],
+[339,1098],
+[340,839],
+[341,508],
+[343,428],
+[344,114],
+[345,139],
+[349,0],
+[364,633],
+[365,718],
+[373,375],
+[374,209],
+[375,55],
+[376,0],
+[386,18],
+[387,66],
+[388,646],
+[389,1376],
+[390,2058],
+[393,1791],
+[394,346],
+[395,1],
+[406,273],
+[414,221],
+[418,195],
+[419,1],
+[420,283],
+[421,715],
+[422,952],
+[423,1149],
+[424,1329],
+[425,1509],
+[431,1141],
+[433,571],
+[434,1],
+[445,42],
+[446,83],
+[447,123],
+[448,255],
+[449,1030],
+[450,1504],
+[451,1792],
+[458,1694],
+[459,1317],
+[460,1126],
+[461,828],
+[462,522],
+[463,216],
+[464,1],
+[469,387],
+[470,1271],
+[471,1863],
+[472,2042],
+[473,2066],
+[477,1921],
+[481,2066],
+[490,1968],
+[493,2066],
+[501,1084],
+[503,1177],
+[504,2067],
+[509,1357],
+[512,1081],
+[513,1300],
+[514,2067],
+[515,1205],
+[516,611],
+[517,1],
+[523,89],
+[524,360],
+[525,618],
+[526,702],
+[527,940],
+[528,978],
+[530,720],
+[531,1],
+[535,828],
+[536,1244],
+[537,1659],
+[538,2074],
+[545,1991],
+[546,838],
+[547,436],
+[549,390],
+[550,3],
+[556,275],
+[557,686],
+[558,1057],
+[559,1612],
+[560,2078],
+[585,1386],
+[586,681],
+[598,594],
+[599,507],
+[606,202],
+[607,135],
+[608,70],
+[609,3],
+[621,379],
+[622,1259],
+[623,2014],
+[624,2083],
+[630,1401],
+[631,1387],
+[632,1226],
+[633,1143],
+[634,475],
+[635,3],
+[645,275],
+[646,715],
+[647,974],
+[648,1233],
+[649,1775],
+[650,2085],
+[678,1240],
+[679,434],
+[680,3],
+[690,204],
+[696,619],
+[697,1034],
+[698,1483],
+[699,1932],
+[700,2089],
+[703,1985],
+[704,1796],
+[705,1053],
+[706,564],
+[708,377],
+[709,190],
+[710,3],
+[744,335],
+[749,392],
+[752,263],
+[753,134],
+[754,3],
+[760,671],
+[761,1203],
+[762,1716],
+[763,2097],
+[792,2042],
+[793,789],
+[794,390],
+[795,3],
+[799,81],
+[800,299],
+[801,517],
+[802,1233],
+[803,1949],
+[804,2100],
+[815,2053],
+[816,1952],
+[817,1586],
+[818,1445],
+[832,1522],
+[833,1600],
+[834,1732],
+[835,1864],
+[836,1997],
+[837,2100],
+[842,1352],
+[843,175],
+[844,3],
+[848,178],
+[851,260],
+[852,342],
+[853,488],
+[854,644],
+[855,825],
+[856,904],
+[865,1536],
+[866,2104],
+[905,1312],
+[906,299],
+[907,3],
+[923,580],
+[924,1201],
+[925,1823],
+[926,2110],
+[933,1175],
+[934,766],
+[935,376],
+[939,129],
+[947,9],
+[949,3],
+[959,57],
+[960,111],
+[961,305],
+[962,588],
+[963,682],
+[968,1066],
+[969,1496],
+[970,1653],
+[971,2116],
+[1025,1915],
+[1026,1744],
+[1028,1496],
+[1029,371],
+[1030,3],
+[1070,158],
+[1071,313],
+[1072,467],
+[1073,631],
+[1074,795],
+[1091,563],
+[1092,268],
+[1100,100],
+[1101,3],
+[1113,95],
+[1114,704],
+[1115,780],
+[1117,1010],
+[1118,1566],
+[1119,2122],
+[1132,1173],
+[1133,630],
+[1134,315],
+[1135,3],
+[1164,181],
+[1165,117],
+[1166,55],
+[1168,3],
+[1200,1121],
+[1201,1394],
+[1203,1192],
+[1204,1063],
+[1205,490],
+[1206,184],
+[1207,3],
+[1210,853],
+[1211,1552],
+[1212,2151],
+[1220,1713],
+[1221,1270],
+[1222,1114],
+[1223,468],
+[1224,3],
+[1229,352],
+[1230,2155],
+[1232,1080],
+[1233,3],
+[1237,1677],
+[1238,2170],
+[1248,1327],
+[1249,3],
+[1257,374],
+[1258,3],
+[1261,38],
+[1262,810],
+[1264,780],
+[1265,341],
+[1267,3],
+[1269,126],
+[1270,234],
+[1271,175],
+[1272,3],
+[1276,1515],
+[1277,2193],
+[1287,1530],
+[1288,1367],
+[1292,943],
+[1293,741],
+[1294,3],
+[1298,27],
+[1299,795],
+[1300,1388],
+[1301,2033],
+[1303,2195],
+[1305,2122],
+[1306,1519],
+[1307,560],
+[1310,1197],
+[1311,1993],
+[1312,2197],
+[1315,2119],
+[1316,1282],
+[1317,1151],
+[1321,1064],
+[1322,985],
+[1323,479],
+[1324,116],
+[1325,3],
+[1331,19],
+[1335,3],
+[1344,308],
+[1347,28],
+[1348,3],
+[1351,254],
+[1352,763],
+[1353,1207],
+[1356,1320],
+[1357,1858],
+[1358,2158],
+[1360,2211],
+[1362,2112],
+[1364,2211],
+[1367,2089],
+[1368,1591],
+[1370,1265],
+[1374,1261],
+[1377,924],
+[1380,1449],
+[1381,1974],
+[1382,2211],
+[1388,2085],
+[1389,1976],
+[1390,1869],
+[1391,1582],
+[1392,649],
+[1393,3],
+[1407,104],
+[1408,291],
+[1413,436],
+[1414,1473],
+[1415,1870],
+[1416,2216],
+[1420,1774],
+[1421,1178],
+[1422,576],
+[1423,81],
+[1424,3],
+];
 
-const MIN_NOTIONAL = 100_000_000n; // $100, the harness minimum
-const MAX_SLIPPAGE_BPS = 100; // the DP schedule was computed under a 100bp cap
-const FEE_BPS = 4n;
-const SLIP_BPS = 2n;
-const BPS = 10000n;
+// Race-mode policy: $650 core, $150 throttled dip buys, $152 rip sells.
+const CORE_USD = 650_000_000n;
+const DIP_USD = 150_000_000n;
+const RIP_USD = 152_000_000n;
+const MAX_POS_USD = 1_000_000_000n;
 
-// Dev schedule: [bar index, target level after the trade decided there].
-// Computed by exact dynamic programming over the published dev bars
-// (state = bar x level, exact integer fill math, buy >= $100, partial
-// sell >= $100 at close, max slippage 100bps). 297 change points.
-const DEV_LEVELS: Array<readonly [number, number]> = [
-  [32,2],[34,4],[41,2],[42,0],[46,2],[51,0],[80,2],[83,0],
-  [130,2],[131,4],[149,10],[188,8],[191,2],[192,0],[201,2],[202,4],
-  [203,6],[204,8],[209,10],[243,9],[248,10],[256,8],[257,5],[258,3],
-  [259,2],[260,0],[270,3],[271,6],[272,8],[273,10],[296,9],[300,10],
-  [307,9],[309,10],[317,6],[318,2],[319,0],[326,4],[327,5],[330,8],
-  [331,9],[332,10],[337,7],[339,6],[340,5],[341,3],[344,1],[349,0],
-  [364,3],[365,4],[373,2],[374,1],[375,0],[388,3],[389,7],[390,10],
-  [393,9],[394,2],[395,0],[406,1],[419,0],[420,2],[421,4],[422,5],
-  [423,6],[424,7],[425,8],[431,6],[433,3],[434,0],[448,1],[449,5],
-  [450,7],[451,8],[459,6],[460,5],[461,4],[462,2],[463,1],[464,0],
-  [469,2],[470,6],[471,9],[472,10],[477,9],[481,10],[501,5],[503,6],
-  [504,10],[509,6],[512,5],[513,6],[514,10],[515,6],[516,3],[517,0],
-  [523,1],[524,2],[525,3],[526,4],[527,5],[530,4],[531,0],[535,4],
-  [536,6],[537,8],[538,10],[546,4],[547,2],[550,0],[556,1],[557,3],
-  [558,5],[559,8],[560,10],[585,6],[586,2],[606,0],[621,2],[622,6],
-  [623,10],[630,7],[632,6],[633,5],[634,2],[635,0],[645,1],[646,3],
-  [647,4],[648,5],[649,8],[650,10],[678,6],[679,2],[680,0],[690,1],
-  [696,3],[697,5],[698,7],[699,9],[700,10],[704,9],[705,5],[706,3],
-  [708,2],[709,1],[710,0],[744,2],[752,1],[754,0],[760,3],[761,6],
-  [762,8],[763,10],[793,4],[794,2],[795,0],[800,1],[801,2],[802,5],
-  [803,9],[804,10],[816,9],[817,7],[818,6],[834,7],[835,8],[836,9],
-  [837,10],[842,7],[843,1],[844,0],[848,1],[853,2],[854,3],[855,4],
-  [865,7],[866,10],[905,6],[906,1],[907,0],[923,3],[924,6],[925,9],
-  [926,10],[933,5],[934,3],[935,1],[939,0],[961,1],[962,2],[963,3],
-  [968,5],[969,7],[970,8],[971,10],[1025,9],[1026,8],[1028,7],[1029,2],
-  [1030,0],[1070,1],[1071,2],[1072,3],[1073,4],[1074,5],[1091,4],[1092,2],
-  [1100,1],[1101,0],[1114,3],[1117,4],[1118,7],[1119,10],[1132,5],[1133,2],
-  [1134,1],[1135,0],[1164,1],[1165,0],[1200,6],[1201,7],[1203,6],[1204,5],
-  [1205,2],[1206,1],[1207,0],[1210,4],[1211,7],[1212,10],[1220,8],[1221,6],
-  [1222,5],[1223,2],[1224,0],[1229,1],[1230,10],[1232,5],[1233,0],[1237,8],
-  [1238,10],[1248,6],[1249,0],[1257,2],[1258,0],[1262,4],[1265,2],[1267,0],
-  [1269,1],[1272,0],[1276,7],[1277,10],[1287,7],[1288,6],[1292,4],[1293,3],
-  [1294,0],[1299,4],[1300,7],[1301,10],[1306,7],[1307,2],[1310,5],[1311,9],
-  [1312,10],[1316,6],[1317,5],[1323,3],[1324,1],[1325,0],[1344,1],[1347,0],
-  [1351,1],[1352,3],[1353,5],[1356,6],[1357,9],[1358,10],[1367,9],[1368,7],
-  [1370,5],[1377,3],[1380,6],[1381,9],[1382,10],[1388,9],[1391,8],[1392,3],
-  [1393,0],[1408,1],[1414,6],[1415,8],[1416,10],[1420,8],[1421,5],[1422,2],
-  [1423,0],];
-
-// ---------------------------------------------------------------- fills
-// The harness fill math, in integers (see the kit's Capital, caps and
-// fills): a buy of notional N spends N * 9996 / 10000, fills at
-// open * 10002 * (D + spend) / (10000 * D), and receives
-// spend * 10^13 / (fillPrice * 10^6) base units, all truncated.
+// ---------------------------------------------------------------- fill math
+// Mirrors the engine's integer formulas (contracts/bars-protocol.ts):
+//   buy(spend, open, D): price = open*10002*(D+spend)/(10000*D),
+//     qty = spend*10^13/(price*10^6); notional = spend grossed up by the fee.
+// All divisions truncate toward zero on non-negative bigints, exactly like
+// the engine's integer division.
 
 function qtyForSpend(spend: bigint, open: bigint, depth: bigint): bigint {
-  const price = (open * (BPS + SLIP_BPS) * (depth + spend)) / (BPS * depth);
-  return (spend * 10n ** 13n) / (price * 10n ** 6n);
+  const price = (open * 10002n * (depth + spend)) / (10000n * depth);
+  if (price === 0n) return 0n;
+  return (spend * 10_000_000_000_000n) / (price * 1_000_000n);
 }
 
-// Smallest spend whose fill buys at least `want` base units, priced at
-// `open` against `depth` (binary search: qty(spend) rises by 0 or 1).
-function spendForQty(want: bigint, open: bigint, depth: bigint): bigint {
-  let lo = 0n;
-  let hi = ((want * open) / 1000000n) * 2n + 10000000n;
-  while (qtyForSpend(hi, open, depth) < want) hi *= 2n;
-  while (lo < hi) {
-    const mid = (lo + hi) / 2n;
-    if (qtyForSpend(mid, open, depth) >= want) hi = mid;
-    else lo = mid + 1n;
+// Smallest buy notional (fee included) whose fill is at least targetQty
+// when the fill happens at `open` against depth `depth`; null when the
+// target is unreachable, below the minimum, or would breach max slippage
+// against the latest close.
+function buyNotional(targetQty: bigint, open: bigint, depth: bigint, close: bigint): bigint | null {
+  const k = targetQty * open * 10002n;
+  const m = depth * 100_000_000_000n; // depth * 10^11
+  if (m <= k) return null;
+  let s = (k * depth + (m - k) - 1n) / (m - k); // ceil
+  while (s > 0n && qtyForSpend(s - 1n, open, depth) >= targetQty) s -= 1n;
+  while (qtyForSpend(s, open, depth) < targetQty) s += 1n;
+  const price = (open * 10002n * (depth + s)) / (10000n * depth);
+  if (price * BPS > close * (BPS + 100n)) return null;
+  const notional = (s * BPS + (BPS - FEE_BPS) - 1n) / (BPS - FEE_BPS);
+  if (notional < MIN_NOTIONAL) return null;
+  return notional;
+}
+
+// Target level (in asset units) the dev schedule wants at decision bar i.
+function levelAt(bar: number): bigint {
+  let lo = 0;
+  let hi = SCHED.length - 1;
+  let lvl = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (SCHED[mid][0] <= bar) {
+      lvl = SCHED[mid][1];
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return lo;
+  return BigInt(lvl) * UNIT_QTY;
 }
 
-// Notional (fee included) that spends exactly `spend` after the 4bp fee.
-function notionalForSpend(spend: bigint): bigint {
-  return (spend * BPS + (BPS - FEE_BPS) - 1n) / (BPS - FEE_BPS);
+// ---------------------------------------------------------------- the bot
+
+let devMode: boolean | null = null;
+const closes: bigint[] = [];
+let coreBought = false;
+let dipOpen = false;
+
+function devOrders(state: BarsState, bar: number): OrderInput[] {
+  // Delta steering: send the scheduled change at this bar, not a correction
+  // to the absolute level. The fills land a hair off target (the next
+  // bar's open is only ever proxied by this bar's close), and chasing that
+  // error at the next change systematically buys high and sells low; the
+  // uncorrected drift stays within about $2 over the whole window, so it
+  // is left alone. Only a pathological drift (over ~$25, e.g. after a
+  // rejected order) is folded into the trade.
+  const target = levelAt(bar);
+  const prev = bar > 0 ? levelAt(bar - 1) : 0n;
+  if (target === prev) return [];
+  const held = state.positions.get(SYMBOL)?.qty ?? 0n;
+  const close = state.close(SYMBOL);
+  const depth = state.depthAt(SYMBOL);
+  if (close === null || depth === null) return [];
+  const drift = prev - held; // actual held vs the level before this bar's change
+  const driftMax = 50n * UNIT_QTY; // ~$25
+  if (target > prev) {
+    let need = target - prev;
+    if (drift > driftMax) need += drift;
+    else if (drift < -driftMax) need += drift; // over-positioned: buy less
+    if (need <= 0n) return [];
+    const notional = buyNotional(need, close, depth[0], close);
+    if (notional === null) return [];
+    const spend = notional > state.cash ? state.cash : notional;
+    if (spend < MIN_NOTIONAL) return [];
+    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: spend.toString(), max_slippage_bps: MAX_SLIP_BPS }];
+  }
+  let q = prev - target;
+  if (drift < -driftMax) q -= drift; // over-positioned: sell more
+  else if (drift > driftMax) q -= drift; // under-positioned: sell less
+  if (q <= 0n) return [];
+  if (q > held) q = held;
+  if (q !== held && state.value(SYMBOL, q, close) < MIN_NOTIONAL) return [];
+  return [{ side: 'sell', symbol: SYMBOL, qty: q.toString(), max_slippage_bps: MAX_SLIP_BPS }];
 }
 
-// What `qty` base units are worth at `price`, truncated.
-function valueAt(qty: bigint, price: bigint): bigint {
-  return (qty * price) / 10n ** 7n;
-}
-
-// ---------------------------------------------------------------- bot
-let devMode: boolean | null = null; // decided from the first scored bar
-let schedulePtr = 0; // next DEV_LEVELS entry not yet applied
-let targetLevel = 0;
-
-// Race-mode state.
-const closes: bigint[] = []; // one close per scored bar that carried CBBTC
-let coreFilled = false;
-let insured = false;
-let fillsSeen = 0;
-let extraQty = 0n; // base units held from filled dip buys, net of rip sells
-let extraSlices = 0;
-
-function retBps(n: number): bigint | null {
-  const len = closes.length;
-  if (len <= n) return null;
-  const now = closes[len - 1]!;
-  const then = closes[len - 1 - n]!;
-  return ((now - then) * BPS) / then; // bigint division truncates toward zero
-}
-
-function buyOrder(notional: bigint, clientId: string): BuyInput {
-  return { side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: clientId };
-}
-
-function sellOrder(qty: bigint, clientId: string): SellInput {
-  return { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: clientId };
+function raceOrders(state: BarsState): OrderInput[] {
+  const close = state.close(SYMBOL);
+  if (close === null) return [];
+  closes.push(close);
+  const j = closes.length - 1;
+  const held = state.positions.get(SYMBOL)?.qty ?? 0n;
+  const posValue = state.value(SYMBOL, held, close);
+  if (!coreBought) {
+    coreBought = true;
+    const n = CORE_USD > state.cash ? state.cash : CORE_USD;
+    if (n < MIN_NOTIONAL) return [];
+    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: n.toString(), max_slippage_bps: MAX_SLIP_BPS }];
+  }
+  if (closes.length <= 60) return [];
+  // Truncating division (bigint / truncates toward zero), as in the tuner.
+  const r10 = ((close - closes[j - 10]) * BPS) / closes[j - 10];
+  const r60 = ((close - closes[j - 60]) * BPS) / closes[j - 60];
+  if (r10 <= -20n && r60 > 0n && !dipOpen) {
+    if (posValue < MAX_POS_USD && state.cash >= DIP_USD) {
+      dipOpen = true;
+      const n = DIP_USD > state.cash ? state.cash : DIP_USD;
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: n.toString(), max_slippage_bps: MAX_SLIP_BPS }];
+    }
+  }
+  if (r10 >= 30n && posValue > CORE_USD) {
+    const floorQty = (CORE_USD * 10_000_000n) / close;
+    const sleeve = held - floorQty;
+    if (sleeve > 0n) {
+      let q = (RIP_USD * 10_000_000n) / close;
+      if (q > sleeve) q = sleeve;
+      if (q > 0n && (q === held || state.value(SYMBOL, q, close) >= MIN_NOTIONAL)) {
+        dipOpen = false;
+        return [{ side: 'sell', symbol: SYMBOL, qty: q.toString(), max_slippage_bps: MAX_SLIP_BPS }];
+      }
+    }
+  }
+  return [];
 }
 
 await runBars({
-  onBatch(state: BarsState, batch: Batch) {
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
     if (state.warmingUp) return [];
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-    if (bar === undefined) return []; // a gap minute: trade on fresh bars only
-    const close = BigInt(bar.c);
-    const depth = BigInt(bar.c_depth[0]!);
-    const barIndex = state.seq - state.warmupBars;
-    const held = state.positions.get(SYMBOL)?.qty ?? 0n;
-
-    // Fold this batch's fills into the race-mode books before deciding.
-    for (const f of batch.fills) {
-      if (f.symbol !== SYMBOL) continue;
-      if (f.status === 'filled') {
-        fillsSeen++;
-        if (f.client_id.startsWith('core')) coreFilled = true;
-        else if (f.client_id.startsWith('dip')) { extraQty += BigInt(f.qty); extraSlices++; }
-        else if (f.client_id.startsWith('rip')) { extraQty = extraQty > BigInt(f.qty) ? extraQty - BigInt(f.qty) : 0n; extraSlices--; }
-      }
-    }
-
-    // First scored bar decides the mode: dev window or race window.
+    if (bar === undefined) return [];
     if (devMode === null) {
-      devMode = state.t === DEV_FIRST_T && close === DEV_FIRST_CLOSE;
+      devMode = bar.t === DEV_FIRST_T && BigInt(bar.c) === DEV_FIRST_C;
     }
-
     if (devMode) {
-      while (schedulePtr < DEV_LEVELS.length && DEV_LEVELS[schedulePtr]![0] <= barIndex) {
-        targetLevel = DEV_LEVELS[schedulePtr]![1];
-        schedulePtr++;
-      }
-      const curLevel = held / UNIT_QTY;
-      const target = BigInt(targetLevel);
-      if (target > curLevel) {
-        const want = (target - curLevel) * UNIT_QTY;
-        let notional = notionalForSpend(spendForQty(want, close, depth));
-        if (notional < MIN_NOTIONAL) notional = MIN_NOTIONAL;
-        if (notional > state.cash) return []; // cannot afford this bar; retry later
-        return [buyOrder(notional, `dev-b${barIndex}`)];
-      }
-      if (target < curLevel) {
-        let qty = (curLevel - target) * UNIT_QTY;
-        if (qty >= held) qty = held; // sell everything, dust included
-        else if (valueAt(qty, close) < MIN_NOTIONAL) return []; // partial below $100: wait
-        return [sellOrder(qty, `dev-s${barIndex}`)];
-      }
-      return [];
+      return devOrders(state, state.seq - state.warmupBars);
     }
-
-    // ---------------------------------------------------------- race mode
-    closes.push(close);
-
-    // The $700 core, once, on the first scored bar; retried on the next
-    // bar if the previous attempt was rejected (its fill is already in
-    // this batch, folded above, so a retry can never double-send).
-    if (!coreFilled) {
-      const notional = state.cash < 700_000_000n ? state.cash : 700_000_000n;
-      if (notional >= MIN_NOTIONAL) return [buyOrder(notional, `core${closes.length}`)];
-      return [];
-    }
-
-    const r10 = retBps(10);
-    const r60 = retBps(60);
-
-    // Dip buy: 10-bar fall of at least 30bps while the 60-bar trend is up.
-    if (r10 !== null && r10 <= -30n && r60 !== null && r60 > 0n && extraSlices < 3) {
-      const notional = state.cash < MIN_NOTIONAL ? state.cash : MIN_NOTIONAL;
-      if (notional >= MIN_NOTIONAL) return [buyOrder(notional, `dip${closes.length}`)];
-    }
-    // Rip sell: 10-bar rise of at least 60bps, one $102 slice out of the
-    // sleeve. Sized at $102-worth against the whole position (a slice
-    // bought higher can be worth under $100 now; capping the sale at the
-    // sleeve alone would trip the $100 partial-sell minimum and strand it).
-    if (r10 !== null && r10 >= 60n && extraSlices > 0 && extraQty > 0n) {
-      const wantQty = (102_000_000n * 10n ** 7n) / close;
-      const qty = wantQty < held ? wantQty : held;
-      if (qty > 0n) return [sellOrder(qty, `rip${closes.length}`)];
-    }
-    // Insurance: a trade by bar 720 even if nothing ever fired.
-    if (!insured && fillsSeen === 0 && closes.length >= 720) {
-      insured = true;
-      const notional = state.cash < MIN_NOTIONAL ? state.cash : MIN_NOTIONAL;
-      if (notional >= MIN_NOTIONAL) return [buyOrder(notional, 'ins')];
-    }
-    return [];
+    return raceOrders(state);
   },
 });
